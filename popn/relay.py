@@ -25,6 +25,7 @@ import time
 
 EXPECT_TTL = 180.0   # s a 0x4409 registration stays valid (covers the P2P retry round)
 PAIR_WAIT = 30.0     # s a first connection waits for its partner
+SILENT = 180.0       # s without a byte before a battle's link is dropped (a block goes every frame)
 
 
 def _ip(addr):
@@ -32,9 +33,32 @@ def _ip(addr):
     return ip[7:] if ip.startswith("::ffff:") else ip
 
 
+def accept_forever(srv, handler, log=print):
+    """Run handler(sock, addr) for every connection. Only closing `srv` ends it: a failed
+    accept (no file descriptors left, a caller that hung up) is logged and tried again."""
+    while True:
+        try:
+            sock, addr = srv.accept()
+        except OSError as e:
+            if srv.fileno() < 0:
+                return
+            log(f"accept failed: {e!r}")
+            time.sleep(0.2)
+            continue
+        try:
+            handler(sock, addr)
+        except Exception as e:         # noqa: BLE001 one bad connection must not stop the server
+            log(f"connection from {addr} dropped: {e!r}")
+            sock.close()
+
+
 def _alive(sock):
-    """False if the waiting console already hung up (readable and EOF)."""
+    """False if the waiting console already hung up. Its first block is usually still unread,
+    which hides the EOF from recv, so ask the kernel first (Linux): TCP_INFO's first byte is
+    the state, 1 = established."""
     try:
+        if hasattr(socket, "TCP_INFO") and sock.family in (socket.AF_INET, socket.AF_INET6):
+            return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] == 1
         r, _, _ = select.select([sock], [], [], 0)
         if not r:
             return True
@@ -53,13 +77,13 @@ class Relay:
 
     def expect(self, match_key, ip):
         """Register that the console at `ip` will connect for `match_key` (gate, 0x4409)."""
-        now = time.time()
+        now = time.monotonic()
         with self.lock:
             self.expected = [e for e in self.expected if e[2] > now and e[:2] != (match_key, ip)]
             self.expected.append((match_key, ip, now + EXPECT_TTL))
 
     def _key_for(self, ip):
-        now = time.time()
+        now = time.monotonic()
         for key, eip, deadline in reversed(self.expected):
             if eip == ip and deadline > now:
                 return key
@@ -74,7 +98,11 @@ class Relay:
                 partner = None
             else:
                 partner = self.waiting.pop(key, None)
-                if partner is not None and not _alive(partner[0]):
+                # Two addresses are registered and this one is waiting already: it is the same
+                # console dialing again, not its opponent.
+                again = (partner is not None and partner[1] == ip
+                         and len({e[1] for e in self.expected if e[0] == key}) > 1)
+                if partner is not None and (again or not _alive(partner[0])):
                     self.log(f"relay: dropping dead waiter {partner[1]} for {key}")
                     partner[0].close()
                     partner = None
@@ -105,6 +133,9 @@ class Relay:
 
     @staticmethod
     def splice(a, b):
+        a.settimeout(SILENT)
+        b.settimeout(SILENT)
+
         def pump(src, dst):
             try:
                 while True:
@@ -127,15 +158,6 @@ class Relay:
         a.close()
         b.close()
 
-    def serve(self, bind, port):
-        srv = socket.create_server((bind, port), reuse_port=False)
-        self.log(f"popn relay on {bind}:{port}")
-        self.serve_on(srv)
-
     def serve_on(self, srv):
-        while True:
-            try:
-                sock, addr = srv.accept()
-            except OSError:
-                return              # listening socket closed (shutdown / tests)
-            threading.Thread(target=self.handle, args=(sock, addr), daemon=True).start()
+        accept_forever(srv, lambda sock, addr: threading.Thread(
+            target=self.handle, args=(sock, addr), daemon=True).start(), self.log)

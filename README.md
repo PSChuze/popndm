@@ -118,6 +118,18 @@ address. That changes three things:
 
 On Linux, published ports keep each player's own address and all of this works as meant.
 
+## Online rewards
+
+Six characters and three BGMs can only be unlocked online. The game keeps them in its own
+save data.
+
+- The characters arrive at the first login. Points open each one for battles: 100, 200, 350,
+  500, 750 and 1000, checked on the result screen after a match.
+- The BGMs arrive at the next login once a character has 50, 300 and 600 points.
+
+A win is worth 30 points or more, a draw 15, a loss 10. The original numbers are not known;
+these are in `popn/model.py` (`REWARDS`). `POPN_REWARDS=0` turns the rewards off.
+
 ## Known limits
 
 - **One console per character.** A character that is already in the lobby on one console
@@ -125,13 +137,12 @@ On Linux, published ports keep each player's own address and all of this works a
   message until the first has been silent for 15 seconds, and then takes its place. Two
   consoles can share a login id if each picks a different character.
 - The game's unfinished puzzle mode (the greyed-out menu item) is not served.
-- Three ranking pages (balls cleared, top characters, top attack balls) are empty.
 
 ## Admin panel
 
 The gate has an admin port for an [OpenLobby](https://github.com/PrettyOpenLobby/OpenLobby)
-admin panel: who is online and in which room, the rooms, Disconnect a player (with a
-player picker), and a Rankings page. It is reached only over the Docker network
+admin panel: who is online and in which room, the rooms, Disconnect a player and Set a
+new password (with a player picker), an Accounts page and a Rankings page. It is reached only over the Docker network
 `openlobby`, as `http://popn:5738`, never published. The panel finds the server by its
 labels (`org.openlobby.role=game`, `org.openlobby.game.key=popn`).
 
@@ -152,6 +163,7 @@ Settings live in `.env`; apply changes with `docker compose up -d`.
 | `POPN_P2P_RELAY` | 1 | battles go through the relay (installs with the relay patch) |
 | `POPN_RELAY_HOST` | empty | the relay address handed out; empty = as the server list |
 | `POPN_AUTH_OPEN` | 1 | an unknown login id is let in and becomes an account |
+| `POPN_REWARDS` | 1 | the online-only characters and BGMs; 0 = give none |
 | `POPN_IDLE_TIMEOUT` | 120 | seconds of silence before a lobby connection is dropped |
 | `POPN_LIVE_EVERY` | 10 | seconds between writes of `data/board/live.json`; 0 = off |
 | `POPN_ADMIN_TOKEN` | empty | admin port token; empty keeps the admin port off |

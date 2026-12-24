@@ -9,11 +9,18 @@ logged.
   POST /v1/verify        {"account", "password"} -> {"ok": true, "account", "key"}
                                                    | {"ok": false, "error": "no_account"|"bad_password"}
   POST /v1/set-password  {"account", "password"} -> {"ok": true} | {"ok": false, "error": ...}
+  POST /v1/characters    {"keys": [...], "viewer_keys": [...]}
+                         -> {"ok": true, "accounts": {key: [{"id", "name", "job", "takes_requests",
+                                                            "friends_with", "pending_with", "asked_by"}]}}
+  POST /v1/friend-request {"from_key", "from_character", "to_key", "to_character"}
+                         -> {"ok": false, "error": "no_friend_list", "message": "<a sentence>"}
 
 `account` is the name the player types in the game; the reply's `account` is the stored spelling and
 `key` the game's own stable id for it (pop'n: the login id itself). The website keeps the link by
 key. pop'n adds "no_password": the id exists but the server holds no password for it (an open-mode
-login), so nothing can be checked; the website lets the player claim it by setting one.
+login), so nothing can be checked; the website lets the player claim it by setting one. The two
+friend-finder routes are the website's "Find friends in your games". pop'n has no friend list, so
+they list who plays (job = the rank badge, takes_requests false) and refuse every request.
 """
 import hashlib
 import hmac

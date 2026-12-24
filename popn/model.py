@@ -24,7 +24,9 @@ f3 player class. Rank follows the client's own formula (rank()).
 import json
 import os
 import re
+import shutil
 import threading
+import time
 
 from . import bf
 from . import wire
@@ -36,6 +38,7 @@ NO_ROOM = 0xFFFFFFFF     # user record location when not in a room
 ROOM_DELETE = 0x3EB      # 0x4306 state value that deletes the room
 ROOM_STATE = 0           # 0x4304/0x4306 state for a live room (other values unknown)
 ROOM_CAPACITY = 2
+BACKUP_EVERY = 86400     # s between copies of accounts.json (accounts.json.bak)
 
 _PLACEHOLDER = re.compile(r"^POPN\d+$")
 
@@ -54,6 +57,10 @@ _PLAY_BRACKETS = ((10, 0, -100), (20, 2, -80), (30, 4, -60), (40, 6, -40), (50, 
 _HISCORE_BONUS = ((20000, 0), (30000, 5), (40000, 10), (50000, 15), (60000, 20),
                   (70000, 30), (80000, 40), (100000000, 50))
 _RANK_THRESHOLDS = (-99, -75, -50, -25, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 150, 200)
+# The rank badges in English, f1 order: the client's rank table (elf 0x331dc8..0x331e50, 8th
+# kyu..god) as translation/elf.en.tsv words it.
+RANK_NAMES = ("8 Kyu", "7 Kyu", "6 Kyu", "5 Kyu", "4 Kyu", "3 Kyu", "2 Kyu", "1 Kyu", "1 Dan",
+              "2 Dan", "3 Dan", "4 Dan", "5 Dan", "6 Dan", "7 Dan", "8 Dan", "Master", "God")
 
 
 def rank(plays, wins, hiscore):
@@ -74,13 +81,15 @@ def rank(plays, wins, hiscore):
 
 
 # 0x4508 per-player battle stats, 124 B big-endian:
-#   +0 u8 outcome 4 win / 8 lose / 0x10 draw; +1 u8 character*2 + variant (the id of the
-#   chara/attack ranking tables, < 0x32); +2 u8 battle setting; +3 u8 low byte of the game's
+#   +0 u8 outcome 4 win / 8 lose / 0x10 draw; +1 u8 character*2 + colour (the id of the
+#   chara ranking, < 50; the second player to pick a character gets colour 1); +2 u8 attack
+#   ball (the id of the attack ranking, < 50); +3 u8 low byte of the game's
 #   running total that each move's attack count is added to (attack balls sent, wraps at
 #   256); +4 u32 score; +8 u32 balls placed by the per-character attack routines (sent or
 #   received: unresolved); +12 u32 balls cleared this game (running sum); +16 u32 max
 #   chain; +20 u32[26] chain-length histogram.
 BATTLE_LEN = 124
+PICKS = 50               # ids in the chara and attack tables: 25 characters x 2
 BATTLE_KEYS = ("games", "max_chain", "balls_total", "balls_best", "atk_total", "drop_total")
 
 
@@ -89,10 +98,10 @@ def parse_battle(p):
     if len(p) < BATTLE_LEN:
         return None
     r = wire.Reader(p)
-    outcome, chara, setting, atk = r.u8(), r.u8(), r.u8(), r.u8()
+    outcome, chara, ball, atk = r.u8(), r.u8(), r.u8(), r.u8()
     score, drops, balls, max_chain = r.u32(), r.u32(), r.u32(), r.u32()
     hist = [r.u32() for _ in range(26)]
-    return {"outcome": outcome, "chara": chara, "setting": setting, "atk": atk,
+    return {"outcome": outcome, "chara": chara, "ball": ball, "atk": atk,
             "score": score, "drops": drops, "balls": balls, "max_chain": max_chain,
             "hist": hist}
 
@@ -106,6 +115,31 @@ def points_delta(me_rank, opp_rank, outcome):
     if outcome == "draw":
         return 15
     return 10
+
+
+# What 0x451e gives. The original list is not in the client, so the points are our own, in
+# scale with points_delta. These are exactly the characters and BGM that nothing offline
+# unlocks (the game shows them as "appears in ONLINE MODE").
+#   Character: the client adds it, with its first attack ball, at the next login whatever the
+#   points. Once a finished match leaves the player at the points here, it opens for battles
+#   and its second attack ball is added. The client checks that itself.
+#   BGM: the client adds it at login whatever the points, so the server lists it only when
+#   one of the login's characters has them.
+REWARD_CHARACTER, REWARD_BGM = 0, 1
+REWARDS = ((REWARD_CHARACTER, 11, 100), (REWARD_CHARACTER, 13, 200), (REWARD_CHARACTER, 19, 350),
+           (REWARD_CHARACTER, 20, 500), (REWARD_CHARACTER, 23, 750), (REWARD_CHARACTER, 24, 1000),
+           (REWARD_BGM, 3, 50), (REWARD_BGM, 4, 300), (REWARD_BGM, 5, 600))
+assert len(REWARDS) <= 16        # the client's list has 16 slots and no length check
+
+
+def rewards_body(best_points):
+    """The 0x451e body for a login whose best character has `best_points`:
+    {u32 kind; u32 index; u32 points} each."""
+    w = wire.Writer()
+    for kind, index, points in REWARDS:
+        if kind == REWARD_CHARACTER or best_points >= points:
+            w.u32(kind).u32(index).u32(points)
+    return w.bytes()
 
 
 def printable_cp932(raw):
@@ -122,10 +156,21 @@ def printable_cp932(raw):
     return text
 
 
+def cut(raw, n):
+    """cp932 bytes cut to at most `n`, never through a two-byte character."""
+    i = 0
+    while i < min(n, len(raw)):
+        step = 2 if 0x81 <= raw[i] <= 0x9F or 0xE0 <= raw[i] <= 0xFC else 1
+        if i + step > n:
+            break
+        i += step
+    return raw[:i]
+
+
 def name_bytes(name, n=0x20):
     """A name as the client stores it: cp932, cut so a NUL always fits in `n` bytes."""
     b = name.encode("cp932", "replace") if isinstance(name, str) else bytes(name)
-    return b.split(b"\0", 1)[0][:n - 1]
+    return cut(b.split(b"\0", 1)[0], n - 1)
 
 
 class Character:
@@ -202,6 +247,7 @@ class Room:
         # match state
         self.ready = set()            # uids that sent 0x4500
         self.in_battle = False
+        self.result_due = False       # a battle started (0x4517) and its result is not in yet
         self.p2p_reporter = None      # uid that reported the current P2P failure round
         # post-match: uids whose 0x4508 is still due; 0x4402 replies held until they land
         self.stats_pending = set()
@@ -254,6 +300,7 @@ class ServerState:
         self._next_char = 1           # GLOBAL: char id = the client's uid
         self._next_room = 1
         self.chara = {}               # str(0x4508 +1 id) -> {games, wins, atk_total, ...}
+        self.attack = {}              # str(0x4508 +2 attack ball) -> {games, wins}
         self.load()
 
     # -- accounts / characters (persisted) --
@@ -284,12 +331,14 @@ class ServerState:
             return a
 
     def add_character(self, key, name, raw_name=b"", stats=None, flags=(0, 0, 1), extra=None):
+        """The new Character, or None when the account already has MAX_CHARS."""
         with self.lock:
             acct = self.account(key)
+            if len(acct.characters) >= MAX_CHARS:
+                return None
             c = Character(self._next_char, name, raw_name, stats, flags, extra)
             self._next_char += 1
             acct.characters.append(c)
-            del acct.characters[:-MAX_CHARS]
             self.save()
             return c
 
@@ -305,7 +354,7 @@ class ServerState:
 
     def record_battle(self, char, b):
         """Fold one parsed 0x4508 (parse_battle) into the character's lifetime totals and
-        the per-character-id table. Call once per player per finished match."""
+        the tables of what was picked. Call once per player per finished match, then save()."""
         with self.lock:
             t = char.battle
             t["games"] += 1
@@ -320,7 +369,15 @@ class ServerState:
             ch["wins"] += b["outcome"] == 4
             ch["atk_total"] += b["atk"]
             ch["drop_total"] += b["drops"]
-            self.save()
+            ball = self.attack.setdefault(str(b["ball"]), {"games": 0, "wins": 0})
+            ball["games"] += 1
+            ball["wins"] += b["outcome"] == 4
+
+    def name_taken(self, name, key):
+        """Whether an account other than `key` has a character of this name."""
+        with self.lock:
+            return any(c.name == name for k, a in self.accounts.items() if k != key
+                       for c in a.characters)
 
     def character(self, cid):
         with self.lock:
@@ -350,19 +407,48 @@ class ServerState:
 
     # -- persistence --
     def load(self):
+        """Read accounts.json. A damaged file is set aside (.damaged-<time>), never written
+        over, and the copy (.bak) is read instead. A file that cannot be opened at all raises:
+        starting empty would replace every account at the next save."""
         if not self.path or not os.path.exists(self.path):
             return
-        try:
-            with open(self.path, encoding="utf-8") as fh:
-                d = json.load(fh)
-        except (OSError, ValueError):
-            return
         with self.lock:
-            self.accounts = {k: Account.from_json(v) for k, v in d.get("accounts", {}).items()}
-            self._next_char = d.get("next_char", 1)
-            self.chara = d.get("chara", {})
+            try:
+                self._read(self.path)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                aside = f"{self.path}.damaged-{int(time.time())}"
+                os.replace(self.path, aside)
+                print(f"state: {self.path} is damaged ({e!r}), kept as {aside}", flush=True)
+                try:
+                    self._read(self.path + ".bak")
+                    print(f"state: {len(self.accounts)} account(s) read from the copy", flush=True)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e2:
+                    print(f"state: no usable copy ({e2!r}), starting empty", flush=True)
+                    return
+                self.save()
+                return
+            self._backup(0)
             if self._migrate():
                 self.save()
+
+    def _read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        accounts = {k: Account.from_json(v) for k, v in d.get("accounts", {}).items()}
+        self.accounts = accounts
+        self.chara, self.attack = d.get("chara", {}), d.get("attack", {})
+        self._next_char = d.get("next_char", 1)
+
+    def _backup(self, max_age=BACKUP_EVERY):
+        """Copy accounts.json to .bak unless that copy is younger than max_age seconds."""
+        bak = self.path + ".bak"
+        try:
+            if os.path.exists(bak) and time.time() - os.path.getmtime(bak) < max_age:
+                return
+            shutil.copyfile(self.path, bak + ".tmp")
+            os.replace(bak + ".tmp", bak)
+        except OSError as e:
+            print(f"state: could not copy {self.path}: {e!r}", flush=True)
 
     def _migrate(self):
         """Bring an older accounts.json up to date. Character ids used to start at 1 per
@@ -405,11 +491,16 @@ class ServerState:
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"accounts": {k: a.to_json() for k, a in self.accounts.items()},
-                           "next_char": self._next_char, "chara": self.chara},
+                           "next_char": self._next_char, "chara": self.chara,
+                           "attack": self.attack},
                           fh, ensure_ascii=False, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())      # or a power cut can leave an empty file behind
+            if os.path.exists(self.path):
+                self._backup()
             os.replace(tmp, self.path)
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"state: could not save {self.path}: {e!r}", flush=True)
 
 
 # -- payload parsers --------------------------------------------------------

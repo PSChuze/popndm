@@ -20,10 +20,11 @@ Default record: rank \t id \t name \t value \t dan \t prefecture \n
     id = the character id (the uid; with the name it highlights the player's own row),
     value = "%8d", dan = 0..17 (indexes the client's own dan-name table),
     prefecture <= 8 bytes. Division: prefecture \t v1 \t v2 \n.
-Max chain comes from the best 0x4508 +16 per character. Balls cleared (dtama), top
-characters and top attack balls stay empty until their meaning is confirmed; the
-gate already collects the 0x4508 totals they will be built from. The patch list is
-answered empty = "no patch" (the gate never advertises a newer version).
+Max chain comes from the best 0x4508 +16 per character, balls cleared (dtama) from the
+lifetime sum of +12. Top characters and top attack balls: rank \t id \t rate \n, with
+id = the 0x4508 +1 / +2 byte (0..49) and rate = its share of all picks in 1/100 %; a
+rate of 0 ends the client's table, so those are left out. The patch list is answered
+empty = "no patch" (the gate never advertises a newer version).
 
 Env: POPN_WEB_BIND (0.0.0.0), POPN_WEB_PORT (80), POPN_LOG_DIR (./data/logs),
      POPN_STATE_DB (./data/accounts.json).
@@ -31,6 +32,8 @@ Env: POPN_WEB_BIND (0.0.0.0), POPN_WEB_PORT (80), POPN_LOG_DIR (./data/logs),
 import datetime
 import json
 import os
+import signal
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -40,6 +43,8 @@ RANKINGS = {
     "dan", "pwin", "kati", "lose", "play", "chain",
     "dtama", "division", "chara", "attack", "score", "point",
 }
+PICK_CATEGORIES = ("chara", "attack")
+MAX_POST = 65536
 MAX_ROWS = 100           # the client pages 10 per screen; keep the download small
 NAME_BYTES = 16          # record +0x08 is str[17]
 PREF_BYTES = 8           # record +0x2f is str[9]
@@ -70,32 +75,34 @@ def state_path():
     return os.environ.get("POPN_STATE_DB", os.path.join("data", "accounts.json"))
 
 
-_cache = {"key": None, "chars": []}
+_cache = {"key": None, "state": ([], {})}
 _cache_lock = threading.Lock()
 
 
-def load_characters(path=None):
-    """Every character in accounts.json as a model.Character, re-read when the file
-    changes. A missing or half-written file gives the last good list (or none)."""
+def load_state(path=None):
+    """([every character in accounts.json as a model.Character], {"chara": .., "attack": ..}
+    = the tables of what was picked), re-read when the file changes. A missing or
+    half-written file gives the last good state (or an empty one)."""
     path = path or state_path()
     try:
         st = os.stat(path)
     except OSError:
-        return []
+        return [], {}
     key = (path, st.st_mtime_ns, st.st_size)
     with _cache_lock:
         if _cache["key"] == key:
-            return _cache["chars"]
+            return _cache["state"]
         try:
             with open(path, encoding="utf-8") as fh:
                 d = json.load(fh)
             chars = [model.Character.from_json(c)
                      for a in d.get("accounts", {}).values()
                      for c in a.get("characters", [])]
-        except (OSError, ValueError, KeyError, TypeError):
-            return _cache["chars"]
-        _cache["key"], _cache["chars"] = key, chars
-        return chars
+            picks = {cat: d.get(cat, {}) for cat in PICK_CATEGORIES}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return _cache["state"]
+        _cache["key"], _cache["state"] = key, (chars, picks)
+        return chars, picks
 
 
 def euc(text, limit):
@@ -127,10 +134,19 @@ def _standings(rows):
     return out
 
 
-CHARACTER_CATEGORIES = ("dan", "pwin", "kati", "lose", "play", "chain", "score", "point")
-# dtama / chara / attack: what the client showed is not pinned yet (the 0x4508 totals are
-# being collected in Character.battle and ServerState.chara), so they are served empty.
-SERVED = CHARACTER_CATEGORIES + ("division",)
+CHARACTER_CATEGORIES = ("dan", "pwin", "kati", "lose", "play", "chain", "dtama", "score", "point")
+assert set(CHARACTER_CATEGORIES + PICK_CATEGORIES + ("division",)) == RANKINGS
+
+
+def pick_standings(table):
+    """[(place, id, rate in 1/100 %, games)] for one of PICK_CATEGORIES, from its table in
+    accounts.json ({str(id): {"games": n, ..}})."""
+    games = {int(i): t["games"] for i, t in table.items()
+             if int(i) < model.PICKS and t["games"] > 0}
+    total = sum(games.values())
+    return [(place, i, rate, n) for place, (i, rate, n)
+            in _standings([(n, (i, n * 10000 // total, n)) for i, n in sorted(games.items())])
+            if rate > 0]
 
 
 def division_standings(chars):
@@ -152,6 +168,7 @@ def character_standings(cat, chars):
     s = lambda c, i: c.stats[i]
     key = {
         "chain": lambda c: (c.battle.get("max_chain", 0),),
+        "dtama": lambda c: (min(c.battle.get("balls_total", 0), 99_999_999),),
         "dan":   lambda c: (c.flags[model.RANK], s(c, model.POINTS)),
         "pwin":  lambda c: (s(c, model.WINS) * 10000 // s(c, model.PLAYS), s(c, model.PLAYS)),
         "kati":  lambda c: (s(c, model.WINS),),
@@ -161,19 +178,23 @@ def character_standings(cat, chars):
         "point": lambda c: (s(c, model.POINTS),),
     }[cat]
     pool = [c for c in chars if c.stats[model.PLAYS] > 0
-            and (key(c)[0] > 0 or cat not in ("chain", "score"))]
+            and (key(c)[0] > 0 or cat not in ("chain", "dtama", "score"))]
     return [(place, c, s(c, model.POINTS) if cat == "dan" else key(c)[0])
             for place, c in _standings([(key(c), c) for c in pool])]
 
 
-def ranking_body(cat, lang="j", chars=None):
-    """The TSV body for one ranking category (bytes, always ending in an extra '\\n')."""
-    chars = load_characters() if chars is None else chars
+def ranking_body(cat, lang="j", state=None):
+    """The TSV body for one ranking category (bytes, always ending in an extra '\\n').
+    `state` is load_state()'s."""
+    chars, picks = load_state() if state is None else state
     lines = []
     if cat == "division":
         for place, p, pts, n in division_standings(chars):
             lines.append(b"%d\t%s\t%d\t%d" % (place, euc(pref_name(p, lang), NAME_BYTES), pts, n))
-    elif cat in CHARACTER_CATEGORIES:
+    elif cat in PICK_CATEGORIES:
+        for place, i, rate, _ in pick_standings(picks.get(cat, {})):
+            lines.append(b"%d\t%d\t%d" % (place, i, rate))
+    else:
         for place, c, value in character_standings(cat, chars):
             lines.append(b"%d\t%d\t%s\t%d\t%d\t%s" % (
                 place, c.id, euc(c.name, NAME_BYTES), value,
@@ -201,6 +222,7 @@ def ranking_request(path):
 class Handler(BaseHTTPRequestHandler):
     server_version = "popn-web/1"
     protocol_version = "HTTP/1.0"   # the client speaks 1.0 and expects the close
+    timeout = 30                    # s; a silent connection must not keep its thread
 
     def _log(self, body=b"", sent=None):
         line = (f"{datetime.datetime.now().isoformat(timespec='milliseconds')} "
@@ -253,7 +275,10 @@ class Handler(BaseHTTPRequestHandler):
         self._serve()
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = min(max(int(self.headers.get("Content-Length") or 0), 0), MAX_POST)
+        except ValueError:
+            n = 0
         self._serve(self.rfile.read(n) if n else b"")
 
     def log_message(self, *a):
@@ -266,6 +291,7 @@ def main():
     srv = ThreadingHTTPServer((bind, port), Handler)
     print(f"popn web (ps2pzdweb) on {bind}:{port}, state {state_path()}, "
           f"logs in {log_dir()}", flush=True)
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # PID 1 ignores it otherwise
     srv.serve_forever()
 
 

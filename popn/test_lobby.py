@@ -150,7 +150,10 @@ class Player:
         self.sock.sendall(wire.build(op, self.serial, payload))
 
     def _pump(self):
-        self.buf += self.sock.recv(65536)
+        data = self.sock.recv(65536)
+        if not data:
+            raise ConnectionError("the gate closed the connection")
+        self.buf += data
         while len(self.buf) >= wire.HDR:
             length = struct.unpack(">H", wire.xor(self.buf[:4])[2:4])[0]
             if len(self.buf) < wire.HDR + length:
@@ -171,13 +174,16 @@ class Player:
     def status(self, op):
         return struct.unpack(">i", self.expect(op)[:4])[0]
 
-    def login_and_enter(self, login_id, char_name):
+    def login(self, login_id):
         self.send(0x4003)
         chal = self.expect(0x4004)
         body = (bytes([1]) + login_id.encode().ljust(0x100, b"\0")
                 + gate.login_digest(login_id, chal, "pw"))
         self.send(0x4007, bf.encrypt_payload(body))
         assert self.status(0x4008) == 0
+
+    def login_and_enter(self, login_id, char_name):
+        self.login(login_id)
         create = (char_name.encode("cp932").ljust(32, b"\0") + struct.pack(">II", 1000001, 1000101)
                   + bytes([3, 4, 1]))
         self.send(0x4100, bf.encrypt_payload(create))
@@ -302,11 +308,11 @@ class TwoPlayerTest(unittest.TestCase):
 
         # Stats: B reports first and asks for the user list, which is HELD until A's
         # 0x4508 arrives, so B's result screen sees both players' new numbers.
-        b.send(0x4508, bytes([8, 7, 0, 40]) + struct.pack(">IIII", 1234, 9, 55, 3)
+        b.send(0x4508, bytes([8, 7, 3, 40]) + struct.pack(">IIII", 1234, 9, 55, 3)
                + b"\0" * 104)
         self.assertEqual(b.status(0x450A), 0)
         b.send(0x4402)
-        a.send(0x4508, bytes([4, 12, 0, 90]) + struct.pack(">IIII", 54321, 20, 140, 6)
+        a.send(0x4508, bytes([4, 12, 9, 90]) + struct.pack(">IIII", 54321, 20, 140, 6)
                + b"\0" * 104)
         self.assertEqual(a.status(0x450A), 0)
         n = struct.unpack(">I", b.expect(0x4403))[0]
@@ -327,6 +333,8 @@ class TwoPlayerTest(unittest.TestCase):
         self.assertEqual(model.STATE.chara["12"], {"games": 1, "wins": 1, "atk_total": 90,
                                                    "drop_total": 20})
         self.assertEqual(model.STATE.chara["7"]["wins"], 0)
+        self.assertEqual(model.STATE.attack, {"3": {"games": 1, "wins": 0},
+                                              "9": {"games": 1, "wins": 1}})
         # The third player in the lobby hears both new stat lines.
         got = {struct.unpack(">I", c.expect(0x450F)[:4])[0] for _ in range(2)}
         self.assertEqual(got, {a.uid, b.uid})
@@ -360,6 +368,7 @@ class TwoPlayerTest(unittest.TestCase):
         a = Player("10.0.0.1")
         a.login_and_enter("alice", "ALICE")
         b = Player("10.0.0.2")
+        b.login("alice")
         b.send(0x4106, struct.pack(">I", a.uid))
         self.assertEqual(b.status(0x4107), 0)
         b.send(0x4202, struct.pack(">I", 0))
